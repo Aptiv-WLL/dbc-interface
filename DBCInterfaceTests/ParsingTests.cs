@@ -17,6 +17,39 @@ namespace Aptiv.DBCFiles.Tests
         DBCFile dbf;
         const byte HEAD = 0x50;
 
+        [DataTestMethod]
+        [DataRow("\n", "DisplayECU,DiagnosticTool")]
+        [DataRow("\r\n", "DiagnosticTool, DisplayECU")]
+        public void ParsesBothReceiversAndTheFollowingSignal(string lineEnding, string receivers)
+        {
+            var path = Path.GetTempFileName();
+            try
+            {
+                File.WriteAllText(path, string.Join(lineEnding, new[]
+                {
+                    "BU_: Engine_ECU DisplayECU DiagnosticTool",
+                    "",
+                    "BO_ 2364539904 EEC1: 8 Engine_ECU",
+                    " SG_ EngineSpeed : 0|16@1+ (1,0) [0|7000] \"rpm\" " + receivers,
+                    " SG_ EngineTorq : 16|16@1+ (1,0) [0|30] \"states/bit\" " + receivers
+                }));
+
+                var database = new DBCFile(path);
+                const string messageId = "0x8CF00400";
+                var message = database.Messages[messageId];
+                CollectionAssert.AreEquivalent(new[] { "EngineSpeed", "EngineTorq" },
+                    new List<string>(message.Signals.Keys));
+                CollectionAssert.AreEquivalent(new[] { "Engine_ECU", "DisplayECU", "DiagnosticTool" },
+                    new List<string>(database.ECUs.Keys));
+                Assert.AreSame(message, database.ECUs["DisplayECU"].RxMessages[messageId]);
+                Assert.AreSame(message, database.ECUs["DiagnosticTool"].RxMessages[messageId]);
+            }
+            finally
+            {
+                File.Delete(path);
+            }
+        }
+
         [TestMethod()]
         [TestProperty("Category", "Load DBC")]
         public void DBCFileTest0()

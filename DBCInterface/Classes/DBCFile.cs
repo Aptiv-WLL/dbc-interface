@@ -21,8 +21,8 @@ namespace Aptiv.DBCFiles
         private Dictionary<string, int> NS_Lib = new Dictionary<string, int>();
         private Dictionary<string, int> BS_Lib = new Dictionary<string, int>();
         private Dictionary<int, string> MsgSendTypes = new Dictionary<int, string>();
-        private Dictionary<string, DBCECU> ecus = new Dictionary<string, DBCECU>();
-        private Dictionary<string, DBCMessage> messages = new Dictionary<string, DBCMessage>();
+        private Dictionary<string, IDBCECU> ecus = new Dictionary<string, IDBCECU>();
+        private Dictionary<string, IDBCMessage> messages = new Dictionary<string, IDBCMessage>();
 
         /// <summary>
         /// Specific attributes defined in the DBC file. (eg. "baudrate")
@@ -45,12 +45,12 @@ namespace Aptiv.DBCFiles
         /// The collection of ECUs.
         /// </summary>
         public IReadOnlyDictionary<string, IDBCECU> ECUs
-            => (IReadOnlyDictionary<string, IDBCECU>)ecus;
+            => ecus;
         /// <summary>
         /// The collection of DBC Messages.
         /// </summary>
         public IReadOnlyDictionary<string, IDBCMessage> Messages
-            => (IReadOnlyDictionary<string, IDBCMessage>)messages;
+            => messages;
         /// <summary>
         /// The attributes of this dbc.
         /// </summary>
@@ -116,6 +116,16 @@ namespace Aptiv.DBCFiles
             await Task.Run(()=> { Parse(s); });
         }
 
+        private DBCECU GetOrCreateECU(string name)
+        {
+            if (ecus.TryGetValue(name, out var existing))
+                return (DBCECU)existing;
+
+            var ecu = new DBCECU(name);
+            ecus.Add(name, ecu);
+            return ecu;
+        }
+
         /// <summary>
         /// Parse the given DBCFile string into the librarys.
         /// </summary>
@@ -125,8 +135,8 @@ namespace Aptiv.DBCFiles
             NS_Lib = new Dictionary<string, int>();
             BS_Lib = new Dictionary<string, int>();
             MsgSendTypes = new Dictionary<int, string>();
-            ecus = new Dictionary<string, DBCECU>();
-            messages = new Dictionary<string, DBCMessage>();
+            ecus = new Dictionary<string, IDBCECU>();
+            messages = new Dictionary<string, IDBCMessage>();
             attributes = new Dictionary<string, Dictionary<string, List<string>>>();
             signalGroups = new Dictionary<string, List<IDBCSignal>>();
 
@@ -134,8 +144,9 @@ namespace Aptiv.DBCFiles
             string NS = @"NS_[\t ]*:[\r\t ]*\n(\t[\w]+[\r\t ]*\n)*";
             string BU = @"BU_\s *:(\s +.*)*";
             string BOline = @"BO_\s+\d+\s+\w+:\s*\d+\s+\w+";
-            string SGline = @"SG_\s+\w+\s*\w*\s*:\s*\d+\|\d+@[01][+-]\s+\([\d.-]*,[\d.-]*\)\s+\[.*\|.*\]\s+"".*""(\s+\w+,*\s*)+";
-            string BO = BOline + @"\s+(" + SGline + @")*";
+            string SGline = @"SG_\s+\w+\s*\w*\s*:\s*\d+\|\d+@[01][+-]\s+\([\d.-]*,[\d.-]*\)\s+\[.*\|.*\][ \t]+"
+                + @"""(?<units>[^""\r\n]*)""[ \t]+(?<receiver>\w+)(?:[ \t]*,[ \t]*(?<receiver>\w+))*";
+            string BO = BOline + @"(?:\s+" + SGline + @")*";
             string CM = @"CM_\s+\w+\s+\w+(\s+\w+)*\s+""([^""]*)*""";
             string BA_DEF = @"BA_DEF_\s+.*;";
             string BA_DEF_DEF = @"BA_DEF_DEF_\s+.*;";
@@ -197,18 +208,14 @@ namespace Aptiv.DBCFiles
                     DataLength = Convert.ToInt32(tmp[3]);
 
 
-                    //If ECU doesn't exist, create it
-                    if (!ecus.ContainsKey(ECU_Name))
-                        ecus.Add(ECU_Name, new DBCECU(ECU_Name));
+                    var sender = GetOrCreateECU(ECU_Name);
 
                     // Add a new message
-                    var newMessage = new DBCMessage(midLen + DataLength, ecus[ECU_Name], MsgIDHex, Msg_Name);
+                    var newMessage = new DBCMessage(midLen + DataLength, sender, MsgIDHex, Msg_Name);
                     messages.Add(MsgIDHex, newMessage);
                     
                     // Add message to Messages dictionary in current ECU
-                    if(!ecus[ECU_Name].Messages.ContainsKey(MsgIDHex)) {
-                        ecus[ECU_Name].Messages[MsgIDHex] = (IDBCMessage)newMessage; 
-                    }
+                    sender.Messages[MsgIDHex] = newMessage;
                     
                     // Deal with signal line:
                     // SG_ Tag | Signal ID | Optional Multiplexer | Start Bit + Length (bits) + Byte Direction | (Factor, Offset) | Physical Range [min,max] | Physical Units | Response ECU
@@ -234,7 +241,7 @@ namespace Aptiv.DBCFiles
                         double offset = Convert.ToDouble(tmp[6 + multiplexer], System.Globalization.CultureInfo.InvariantCulture);
                         double physMin = Convert.ToDouble(tmp[7 + multiplexer], System.Globalization.CultureInfo.InvariantCulture);
                         double physMax = Convert.ToDouble(tmp[8 + multiplexer], System.Globalization.CultureInfo.InvariantCulture);
-                        string physUnits = tmp[9 + multiplexer];
+                        string physUnits = sig.Groups["units"].Value;
 
                         //If physMin and physMax are both 0, then physMax is as high as the largest bitvalue
                         physMax = (physMin == 0 && physMax == 0) ? (1 << length) : physMax;
@@ -246,14 +253,8 @@ namespace Aptiv.DBCFiles
                         if (double.IsInfinity(res) || double.IsNaN(res))
                             res = 1;
 
-                        // Responce ECUs
-                        for (i = 10 + multiplexer; i < tmp.Length; i++)
-                        {
-                            if (!ecus.ContainsKey(tmp[i]))
-                                ecus.Add(tmp[i], new DBCECU(tmp[i]));
-                            if (!ecus[tmp[i]].RxMessages.ContainsKey(MsgIDHex))
-                                ecus[tmp[i]].RxMessages.Add(MsgIDHex, messages[MsgIDHex]);
-                        }
+                        foreach (Capture receiver in sig.Groups["receiver"].Captures)
+                            GetOrCreateECU(receiver.Value).RxMessages[MsgIDHex] = newMessage;
 
                         int old = startBit;
 
@@ -273,8 +274,8 @@ namespace Aptiv.DBCFiles
                         }
 
                         // Add a new signal
-                        messages[MsgIDHex].Signals.Add(Snl_name, new DBCSignal(ecus[ECU_Name],
-                            messages[MsgIDHex], (uint)startBit, Snl_name, (uint)length, 0, 0,
+                        newMessage.Signals.Add(Snl_name, new DBCSignal(sender,
+                            newMessage, (uint)startBit, Snl_name, (uint)length, 0, 0,
                             physMax, physMin, normMax, normMin, res, physUnits, descriptor,
                             byteOrder, offset, sig.Value));
                     }
@@ -429,18 +430,19 @@ namespace Aptiv.DBCFiles
                         //Handle attributes if MsgID exists
                         if (messages.ContainsKey(MsgIDHex))
                         {
+                            var message = (DBCMessage)messages[MsgIDHex];
                             attributeName = tmp[1].Replace("\"", "");
                             attributeValue = tmp[4].Replace(";", "");
                             switch (attributeName)
                             {
                                 case "GenMsgCycleTime": //Cycle time
-                                    messages[MsgIDHex].CycleTime = uint.Parse(attributeValue);
+                                    message.CycleTime = uint.Parse(attributeValue);
                                     break;
                                 case "GenMsgSendType": //Launch type(cyclic, spontaneous, etc.)
-                                    messages[MsgIDHex].LaunchType = MsgSendTypes[int.Parse(attributeValue)];
+                                    message.LaunchType = MsgSendTypes[int.Parse(attributeValue)];
                                     break;
                                 case "GenMsgDelayTime":
-                                    messages[MsgIDHex].DelayTime = int.Parse(attributeValue);
+                                    message.DelayTime = int.Parse(attributeValue);
                                     break;
                             }
                         }
@@ -646,10 +648,10 @@ namespace Aptiv.DBCFiles
             lines.Add(ecuLine);
 
             //messages
-            foreach (KeyValuePair<string, DBCMessage> message in messages)
+            foreach (var message in messages)
             {
                 string boLine = "BO_ " + message.Key.ToString().Substring(2) + message.Value.Name + ": " 
-                    + message.Value.Count + " " + message.Value.ECU;
+                    + ((DBCMessage)message.Value).Count + " " + message.Value.ECU;
                 lines.Add(boLine);
 
                 //signals
